@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Theremingle</title>
+<style>
+  body { margin: 0; min-height: 100vh; background: #111; color: #eee; font: 16px system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; box-sizing: border-box; }
+  h1 { margin: 0; font-size: 1.4rem; font-weight: 600; }
+  #stage { position: relative; width: min(960px, 100%); background: #000; border-radius: 8px; overflow: hidden; }
+  video { display: block; width: 100%; transform: scaleX(-1); }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; transform: scaleX(-1); }
+  #readout { font: 600 2rem ui-monospace, monospace; min-height: 2.5rem; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  button, select, input { font: inherit; padding: 8px 16px; border-radius: 6px; border: 1px solid #555; background: #222; color: #eee; }
+  button, select { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid #4cc9f0; outline-offset: 2px; }
+  input { width: 10rem; }
+  .muted { color: #aaa; }
+  #players { list-style: none; padding: 0; margin: 0; display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+  #players li { padding: 4px 12px; border-radius: 999px; border: 2px solid; font: 600 .95rem ui-monospace, monospace; }
+  p { color: #aaa; margin: 0; max-width: 640px; text-align: center; }
+</style>
+</head>
+<body>
+  <h1>Theremingle</h1>
+  <p>A theremin for several people. Join the same room from different computers and play together.</p>
+  <div class="row">
+    <label>Room <input id="room" autocomplete="off" spellcheck="false"></label>
+    <button id="join">Join room</button>
+    <button id="copy" hidden>Copy invite link</button>
+    <span id="roomStatus" class="muted" role="status">Not in a room</span>
+  </div>
+  <ul id="players" aria-label="Players"></ul>
+  <div class="row">
+    <button id="start">Start camera &amp; sound</button>
+    <label>Wave
+      <select id="wave">
+        <option value="sine">sine</option>
+        <option value="triangle">triangle</option>
+        <option value="sawtooth">sawtooth</option>
+        <option value="square">square</option>
+      </select>
+    </label>
+    <span id="status" class="muted" role="status">Camera off</span>
+  </div>
+  <div id="readout" aria-live="off">&nbsp;</div>
+  <div id="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="canvas"></canvas>
+  </div>
+  <p>Right hand: raise your index finger to raise the pitch (C3–C6). Left hand: raise it for louder.
+     Other players' notes show as coloured lines on the grid. You can join a room without a camera to just listen.</p>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker, DrawingUtils }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/vision_bundle.mjs";
+import { joinRoom } from "./vendor/trystero-nostr-0.27.0.min.mjs";
+
+const APP_ID = "bazar.moospirit.org/theremingle";
+const LOW = 130.81, OCTAVES = 3;      // C3 .. C6
+const TOP = 0.1, BOTTOM = 0.9;        // usable vertical band of the frame (normalized)
+const NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+const WAVES = ["sine", "triangle", "sawtooth", "square"];
+const COLORS = ["#f72585", "#ffd166", "#06d6a0", "#b388ff", "#ff9f1c", "#ef476f"];
+const ME = "#4cc9f0";
+
+const clamp01 = v => Math.min(1, Math.max(0, v));
+const heightOf = y => clamp01((BOTTOM - y) / (BOTTOM - TOP));          // 0 at bottom, 1 at top
+const yToFreq = y => LOW * 2 ** (heightOf(y) * OCTAVES);
+const freqToY = f => BOTTOM - (Math.log2(f / LOW) / OCTAVES) * (BOTTOM - TOP);
+const noteName = f => { const n = Math.round(12 * Math.log2(f / 440)) + 69; return NAMES[n % 12] + (Math.floor(n / 12) - 1); };
+
+// Messages come from strangers: accept only a finite pitch in range, a 0..1 volume and a known waveform.
+function parseNote(d) {
+  const f = Number(d?.f), v = Number(d?.v);
+  if (!(f >= LOW / 2 && f <= LOW * 2 ** (OCTAVES + 1)) || !(v >= 0 && v <= 1)) return null;
+  return { f, v, w: WAVES.includes(d.w) ? d.w : "sine" };
+}
+
+// self-check of the mappings and of message validation
+console.assert(noteName(440) === "A4" && noteName(261.63) === "C4", "noteName");
+console.assert(Math.abs(yToFreq(BOTTOM) - LOW) < 0.01 && Math.abs(yToFreq(TOP) - LOW * 8) < 0.01, "yToFreq");
+console.assert(Math.abs(freqToY(yToFreq(0.4)) - 0.4) < 1e-9, "freqToY");
+console.assert(parseNote({ f: 440, v: 0.5, w: "square" })?.w === "square" && parseNote({ f: 440, v: 1, w: "x" }).w === "sine", "parseNote ok");
+console.assert([{ f: "a", v: 1 }, { f: 1e9, v: 1 }, { f: 440, v: 2 }, null, { f: NaN, v: 0 }].every(d => parseNote(d) === null), "parseNote rejects");
+
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d");
+const status = $("status"), roomStatus = $("roomStatus"), readout = $("readout"), playersEl = $("players");
+let audio, master, me, landmarker, draw, noteAction;
+const peers = new Map();              // peerId -> { voice, color, f, v, el }
+let lastF = LOW, lastSentV = 0;
+
+$("room").value = decodeURIComponent(location.hash.match(/room=([^&]+)/)?.[1] ?? "") || crypto.randomUUID().slice(0, 8);
+
+// audio must be created inside a click handler (autoplay policy)
+function ensureAudio() {
+  if (audio) return;
+  audio = new AudioContext();
+  master = audio.createDynamicsCompressor();          // keeps several voices from clipping
+  master.connect(audio.destination);
+  me = makeVoice($("wave").value);
+}
+
+function makeVoice(type) {
+  const osc = audio.createOscillator(), gain = audio.createGain();
+  osc.type = type;
+  gain.gain.value = 0;
+  osc.connect(gain).connect(master);
+  osc.start();
+  return { osc, gain };
+}
+
+function setVoice(voice, f, v, glide) {
+  const now = audio.currentTime;
+  voice.osc.frequency.setTargetAtTime(f, now, glide);
+  voice.gain.gain.setTargetAtTime(v * 0.5, now, glide * 2.5);
+}
+
+$("wave").onchange = e => { if (me) me.osc.type = e.target.value; };
+
+$("join").onclick = () => {
+  ensureAudio();
+  const name = $("room").value.trim() || crypto.randomUUID().slice(0, 8);
+  $("room").value = name;
+  $("room").disabled = $("join").disabled = true;
+  location.hash = "room=" + encodeURIComponent(name);
+  $("copy").hidden = false;
+
+  // identity "none": every tab is its own player, which also makes testing with two tabs work
+  const room = joinRoom({ appId: APP_ID, identity: "none" }, name);
+  noteAction = room.makeAction("note");
+  noteAction.onMessage((data, { peerId }) => {
+    const n = parseNote(data);
+    if (!n) return;
+    const p = peers.get(peerId) ?? addPeer(peerId);
+    if (p.voice.osc.type !== n.w) p.voice.osc.type = n.w;
+    setVoice(p.voice, n.f, n.v, 0.05);                 // slower glide hides network jitter
+    Object.assign(p, n);
+    p.el.textContent = n.v > 0.01 ? noteName(n.f) : "…";
+  });
+  room.onPeerJoin(({ peerId }) => { if (!peers.has(peerId)) addPeer(peerId); });
+  room.onPeerLeave(({ peerId }) => removePeer(peerId));
+  updateRoomStatus();
+};
+
+$("copy").onclick = async () => {
+  await navigator.clipboard.writeText(location.href);
+  $("copy").textContent = "Link copied";
+  setTimeout(() => { $("copy").textContent = "Copy invite link"; }, 1500);
+};
+
+function addPeer(peerId) {
+  const color = COLORS[[...peers.values()].length % COLORS.length];
+  const el = document.createElement("li");
+  el.style.borderColor = el.style.color = color;
+  el.textContent = "…";
+  el.title = "Player " + peerId.slice(0, 6);
+  playersEl.append(el);
+  const p = { voice: makeVoice("sine"), color, f: LOW, v: 0, el };
+  peers.set(peerId, p);
+  updateRoomStatus();
+  return p;
+}
+
+function removePeer(peerId) {
+  const p = peers.get(peerId);
+  if (!p) return;
+  p.voice.gain.gain.setTargetAtTime(0, audio.currentTime, 0.05);
+  p.voice.osc.stop(audio.currentTime + 0.3);
+  p.el.remove();
+  peers.delete(peerId);
+  updateRoomStatus();
+}
+
+function updateRoomStatus() {
+  const n = peers.size;
+  roomStatus.textContent = `In room "${$("room").value}": ${n ? n + " other player" + (n > 1 ? "s" : "") : "waiting for others…"}`;
+}
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  try {
+    ensureAudio();
+    status.textContent = "Starting camera…";
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 }, audio: false });
+    await video.play();
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+
+    status.textContent = "Loading hand model…";
+    const fileset = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm");
+    landmarker = await HandLandmarker.createFromOptions(fileset, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate: "GPU",
+      },
+      runningMode: "VIDEO",
+      numHands: 2,
+    });
+    draw = new DrawingUtils(ctx);
+    status.textContent = "Playing — show your hands";
+    requestAnimationFrame(loop);
+  } catch (err) {
+    console.error(err);
+    status.textContent = "Error: " + err.message;
+    $("start").disabled = false;
+  }
+};
+
+function drawGrid() {
+  const w = canvas.width, h = canvas.height;
+  ctx.font = `${Math.round(h / 40)}px system-ui`;
+  for (let s = 0; s <= OCTAVES * 12; s++) {
+    const y = (BOTTOM - (s / (OCTAVES * 12)) * (BOTTOM - TOP)) * h;
+    const isC = s % 12 === 0;
+    ctx.strokeStyle = isC ? "rgba(76,201,240,.6)" : "rgba(255,255,255,.12)";
+    ctx.lineWidth = isC ? 2 : 1;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w / 2, y); ctx.stroke();   // raw left half = screen right half
+    if (isC) {
+      ctx.save(); ctx.scale(-1, 1);                                           // un-mirror the label text
+      ctx.fillStyle = "rgba(76,201,240,.9)";
+      ctx.fillText("C" + (3 + s / 12), -w + 8, y - 4);
+      ctx.restore();
+    }
+  }
+  // other players' current notes
+  for (const p of peers.values()) {
+    if (p.v <= 0.01) continue;
+    const y = freqToY(p.f) * h;
+    ctx.strokeStyle = p.color;
+    ctx.globalAlpha = 0.4 + 0.6 * p.v;
+    ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w / 2, y); ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+}
+
+let lastTime = -1;
+function loop() {
+  requestAnimationFrame(loop);
+  if (video.currentTime === lastTime) return;
+  lastTime = video.currentTime;
+
+  const { landmarks } = landmarker.detectForVideo(video, performance.now());
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  drawGrid();
+
+  // Assign roles by screen side, not MediaPipe handedness (its labels flip with mirroring).
+  // Screen x is 1 - raw x because the view is mirrored; the rightmost hand plays pitch.
+  const hands = [...landmarks].sort((a, b) => a[9].x - b[9].x);   // smallest raw x = rightmost on screen
+  let pitchHand = null, volHand = null;
+  if (hands.length === 2) [pitchHand, volHand] = hands;
+  else if (hands.length === 1) (1 - hands[0][9].x > 0.5 ? (pitchHand = hands[0]) : (volHand = hands[0]));
+
+  for (const lm of hands) {
+    const color = lm === pitchHand ? ME : "#888";
+    draw.drawConnectors(lm, HandLandmarker.HAND_CONNECTIONS, { color, lineWidth: 3 });
+    draw.drawLandmarks(lm, { color: "#fff", radius: 3 });
+  }
+
+  let vol = 0;
+  if (pitchHand) {
+    lastF = yToFreq(pitchHand[8].y);                     // index fingertip
+    vol = volHand ? heightOf(volHand[9].y) ** 2 : 0.35;
+    readout.textContent = `${noteName(lastF).padEnd(3)} ${lastF.toFixed(1)} Hz  vol ${Math.round(vol * 100)}%`;
+  } else {
+    readout.textContent = volHand ? "Show your right hand to play" : "\u00a0";
+  }
+  setVoice(me, lastF, vol, pitchHand ? 0.02 : 0.04);
+
+  // send every frame while playing, plus one silent frame when you stop
+  if (noteAction && (vol > 0 || lastSentV > 0)) noteAction.send({ f: lastF, v: vol, w: me.osc.type });
+  lastSentV = vol;
+}
+</script>
+</body>
+</html>

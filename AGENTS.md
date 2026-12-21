@@ -37,7 +37,7 @@ Example: `theremin.html` + `theremin.md`.
 ## Principles
 
 - **Simple:** one HTML file per tool where possible. No framework, no build step, no `npm install`.
-- **Self-hosted:** an app should run from a plain static file server. Prefer storing its assets (JS modules, `.wasm`, models) in the repository over loading them from CDNs. If a tool still loads something from the web, say so in its `.md` under "Limits".
+- **Self-hosted:** an app should run from a plain static file server. Prefer storing its assets (JS modules, `.wasm`, models) in the repository over loading them from CDNs. If a tool still loads something from the web, say so in its `.md` under "Limits". Vendored third-party files go in `vendor/`, with the version in the file name and a header comment saying where the file came from and how it was built.
 - **Small:** build the core feature first and leave out the extras.
 - **Browser APIs first:** Web Audio, `getUserMedia`, Canvas, WebGL/WebGPU, WebAssembly.
 
